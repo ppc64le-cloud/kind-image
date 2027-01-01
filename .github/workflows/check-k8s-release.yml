@@ -8,12 +8,32 @@ on:
 jobs:
   check-k8s:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR_BRANCH: k8s-version-update
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
+
+      # Determine the baseline list of "already seen" versions.
+      # If the persistent update PR is still open, its branch holds the most recent
+      # list (not yet merged into main), so compare against that. Otherwise use main.
+      - name: Determine baseline versions
+        id: baseline
+        run: |
+          [ -f .last_k8s_versions ] && cp .last_k8s_versions baseline_versions || touch baseline_versions
+
+          OPEN_PR=$(gh pr list --head "$PR_BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          echo "open_pr=$OPEN_PR" >> $GITHUB_OUTPUT
+
+          if [[ -n "$OPEN_PR" ]]; then
+            echo "Open PR #$OPEN_PR found, using $PR_BRANCH as baseline"
+            git fetch origin "$PR_BRANCH"
+            git show "FETCH_HEAD:.last_k8s_versions" > baseline_versions
+          fi
 
       - name: Fetch latest stable Kubernetes releases
         id: fetch
@@ -23,13 +43,16 @@ jobs:
           curl -s "https://api.github.com/repos/kubernetes/kubernetes/releases?per_page=10" \
             | jq -r '.[].tag_name' \
             | grep -v -- '-alpha' | grep -v -- '-beta' | grep -v -- '-rc' \
-            | sort -V | sort > new_releases  # Sort them version-wise and save
+            | sort > new_releases  # Sort (plain sort, as comm requires) and save
 
-          # Ensure the file with previously seen versions exists
-          [ -f .last_k8s_versions ] || touch .last_k8s_versions
+          # Abort on an empty/failed fetch (e.g. API rate limit) so it cannot wipe the tracked list
+          if [[ ! -s new_releases ]]; then
+            echo "::error::No releases fetched from the GitHub API"
+            exit 1
+          fi
 
-          # Sort the previously seen versions
-          sort -V .last_k8s_versions | sort > last_k8s_versions.sorted
+          # Sort the previously seen versions (baseline from the open PR branch, or main)
+          sort baseline_versions > last_k8s_versions.sorted
 
           # Print out the current and previous release lists
           echo "new_releases:"
@@ -41,22 +64,18 @@ jobs:
           # The command outputs only the versions that are new (in new_releases but not in your recorded old list).
           comm -23 new_releases last_k8s_versions.sorted > compared_versions
 
-          # Output the new versions as a GitHub Action output
-          echo "compared_versions<<EOF" >> $GITHUB_OUTPUT
-          cat compared_versions >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-
-      - name: Check if new versions exist
-        id: has_new
+      - name: Check if tracked versions changed
+        id: changed
         run: |
-          if [[ -s compared_versions ]]; then
+          # Any difference (additions or changed/removed entries) requires a PR update
+          if ! cmp -s new_releases last_k8s_versions.sorted; then
             echo "found=true" >> $GITHUB_OUTPUT
           else
             echo "found=false" >> $GITHUB_OUTPUT
           fi
       
       - name: Trigger build for each new version
-        if: steps.has_new.outputs.found == 'true'
+        if: steps.changed.outputs.found == 'true'
         run: |
           while read -r version; do
             echo "Triggering build for $version"
@@ -67,33 +86,59 @@ jobs:
               -d "{\"ref\":\"main\", \"inputs\": {\"k8s-version\": \"$version\"}}"
           done < compared_versions
 
-      - name: Create pull request 
-        if: steps.has_new.outputs.found == 'true'
-        run: | 
-            # Generate a timestamped branch name
-            BRANCH="k8s-version-update-$(date +'%Y%m%d-%H%M%S')"
-
+      - name: Create or update pull request
+        if: steps.changed.outputs.found == 'true'
+        run: |
             # Configure Git
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
 
-            # Create and switch to the new branch
-            git checkout -b "$BRANCH"
+            # main's current list, sorted
+            [ -f .last_k8s_versions ] || touch .last_k8s_versions
+            sort .last_k8s_versions > main_versions.sorted
 
-            # Copy new versions file
+            # Nothing left to propose (the open PR is stale): close it and delete its branch.
+            # A later run with new versions then creates a fresh PR.
+            if cmp -s new_releases main_versions.sorted; then
+              gh pr close "$OPEN_PR" --delete-branch --comment "Tracked versions now match main; closing as there is nothing to update."
+              exit 0
+            fi
+
+            # (Re)create the branch from the current main and apply the latest versions
+            git checkout -B "$PR_BRANCH"
+
+            # PR body: entries added to / removed from main's list
+            comm -13 main_versions.sorted new_releases > added_versions
+            comm -23 main_versions.sorted new_releases > removed_versions
+            list() { if [[ -s "$1" ]]; then sed 's/.*/- `&`/' "$1"; else echo "_none_"; fi; }
+            {
+              echo 'Updates `.last_k8s_versions` to the latest stable Kubernetes releases.'
+              echo
+              echo '**Added**'
+              list added_versions
+              echo
+              echo '**Removed**'
+              list removed_versions
+            } > pr_body.md
+
             cp new_releases .last_k8s_versions
 
-            # Stage, commit, and push
+            # Stage, commit, and push (force, so the branch always = main + latest list)
             git add .last_k8s_versions
             git commit -m "Update latest available kubernetes version in last_k8s_version"
-            git push origin "$BRANCH"
+            git push --force origin "$PR_BRANCH"
 
-            # Create pull request using GitHub CLI
-            gh pr create \
-                --title "Update latest available verisons in last_k8s_version" \
-                --body "Automated PR to update tracked Kubernetes versions." \
-                --base main \
-                --head "$BRANCH"
+            # Create the PR if none is open; otherwise the push above updated it, so refresh its body
+            if [[ -z "$OPEN_PR" ]]; then
+              gh pr create \
+                  --title "Update tracked Kubernetes versions in .last_k8s_versions" \
+                  --body-file pr_body.md \
+                  --base main \
+                  --head "$PR_BRANCH"
+            else
+              gh pr edit "$OPEN_PR" --body-file pr_body.md
+              echo "Updated existing PR #$OPEN_PR"
+            fi
         env:
-            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            OPEN_PR: ${{ steps.baseline.outputs.open_pr }}
 
